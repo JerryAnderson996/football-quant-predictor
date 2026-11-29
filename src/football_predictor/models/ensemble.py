@@ -45,9 +45,11 @@ class LogLossEnsembleModel(BaseMatchModel):
             random_seed=self.random_seed,
         )
         self.weight_dc_: float = 0.5
+        self.market_shrinkage_w_: float = 0.20
         self.val_log_loss_dc_: float = float("nan")
         self.val_log_loss_gbm_: float = float("nan")
         self.val_log_loss_ens_: float = float("nan")
+        self.val_log_loss_anchored_: float = float("nan")
 
     def set_dc_warm_start(self, prev_dc: DixonColesModel) -> None:
         """Warm-start internal Dixon-Coles optimization from a prior walk-forward model."""
@@ -96,16 +98,35 @@ class LogLossEnsembleModel(BaseMatchModel):
             self.weight_dc_ = float(np.clip(opt.x, 0.0, 1.0))
             self.val_log_loss_ens_ = float(opt.fun)
 
+            # Chronologically optimize Bayesian market-shrinkage weight w on val_df
+            if {"psh", "psd", "psa"}.issubset(val_df.columns):
+                from football_predictor.betting.devig import devig_odds
+                from football_predictor.betting.line_shopping import optimize_shrinkage_weight
+
+                p_ens_val = normalize_probabilities(
+                    self.weight_dc_ * p_dc + (1.0 - self.weight_dc_) * p_gbm
+                )
+                sharp_probs = np.full_like(p_ens_val, np.nan)
+                for idx_v, rec_v in enumerate(val_df.itertuples(index=False)):
+                    oh, od, oa = float(rec_v.psh), float(rec_v.psd), float(rec_v.psa)
+                    if np.all(np.isfinite([oh, od, oa])) and min(oh, od, oa) > 1.0:
+                        sharp_probs[idx_v] = devig_odds([oh, od, oa], method="power")
+                w_shr, ll_anc = optimize_shrinkage_weight(y_val, p_ens_val, sharp_probs)
+                self.market_shrinkage_w_ = float(np.clip(w_shr, 0.05, 0.50))
+                self.val_log_loss_anchored_ = float(ll_anc)
+
             # Warm-start final DC refit from val_dc for faster convergence
             self.dc_model.set_warm_start(val_dc)
             logger.info(
                 "Ensemble weight optimized on chronological val (%d matches): "
-                "w_DC=%.3f | LogLoss DC=%.4f, GBM=%.4f, ENS=%.4f",
+                "w_DC=%.3f, w_shrink=%.3f | LogLoss DC=%.4f, GBM=%.4f, ENS=%.4f, ANC=%.4f",
                 len(val_df),
                 self.weight_dc_,
+                self.market_shrinkage_w_,
                 self.val_log_loss_dc_,
                 self.val_log_loss_gbm_,
                 self.val_log_loss_ens_,
+                self.val_log_loss_anchored_,
             )
         else:
             self.weight_dc_ = 0.5
@@ -137,16 +158,61 @@ class LogLossEnsembleModel(BaseMatchModel):
         away_team_id: str,
         features_row: pd.DataFrame,
         max_goals: int | None = None,
+        home_att_penalty: float = 0.0,
+        home_def_penalty: float = 0.0,
+        away_att_penalty: float = 0.0,
+        away_def_penalty: float = 0.0,
     ) -> dict[str, object]:
-        """Return full prediction bundle for a single upcoming fixture."""
-        dc_markets, score_matrix = self.dc_model.predict_markets(
+        """Return full prediction bundle for a single upcoming fixture.
+
+        When squad availability penalties (injuries/suspensions/rotation) are supplied,
+        Dixon-Coles intensities are shifted directly and the induced log-odds delta is
+        propagated coherently to the ensemble 1X2 probabilities.
+        """
+        base_dc_markets, _ = self.dc_model.predict_markets(
             home_team_id=home_team_id,
             away_team_id=away_team_id,
             max_goals=max_goals,
         )
+        has_avail_shift = any(
+            abs(v) > 1e-9
+            for v in (home_att_penalty, home_def_penalty, away_att_penalty, away_def_penalty)
+        )
+        if has_avail_shift:
+            dc_markets, score_matrix = self.dc_model.predict_markets(
+                home_team_id=home_team_id,
+                away_team_id=away_team_id,
+                max_goals=max_goals,
+                home_att_penalty=home_att_penalty,
+                home_def_penalty=home_def_penalty,
+                away_att_penalty=away_att_penalty,
+                away_def_penalty=away_def_penalty,
+            )
+        else:
+            dc_markets, score_matrix = self.dc_model.predict_markets(
+                home_team_id=home_team_id,
+                away_team_id=away_team_id,
+                max_goals=max_goals,
+            )
+
+        p_dc_base = np.array(
+            [base_dc_markets.p_home, base_dc_markets.p_draw, base_dc_markets.p_away],
+            dtype=np.float64,
+        )
         p_dc = np.array([dc_markets.p_home, dc_markets.p_draw, dc_markets.p_away], dtype=np.float64)
         p_gbm = self.gbm_model.predict_proba(features_row)[0]
-        p_ens = normalize_probabilities(self.weight_dc_ * p_dc + (1.0 - self.weight_dc_) * p_gbm)
+
+        p_ens_base = normalize_probabilities(
+            self.weight_dc_ * p_dc_base + (1.0 - self.weight_dc_) * p_gbm
+        )
+        if has_avail_shift:
+            # Propagate Dixon-Coles log-odds injury shift coherently onto ensemble probabilities
+            delta_log = np.log(np.clip(p_dc, 1e-6, 1.0)) - np.log(np.clip(p_dc_base, 1e-6, 1.0))
+            log_ens = np.log(np.clip(p_ens_base, 1e-6, 1.0)) + delta_log
+            log_ens -= float(np.max(log_ens))
+            p_ens = normalize_probabilities(np.exp(log_ens))
+        else:
+            p_ens = p_ens_base
 
         ens_markets = MarketProbabilities(
             p_home=float(p_ens[0]),
@@ -164,7 +230,9 @@ class LogLossEnsembleModel(BaseMatchModel):
             "markets": ens_markets,
             "score_matrix": score_matrix,
             "p_ensemble": p_ens,
+            "p_ensemble_unadjusted": p_ens_base,
             "p_dixon_coles": p_dc,
             "p_gbm": p_gbm,
             "weight_dc": self.weight_dc_,
+            "availability_adjusted": has_avail_shift,
         }

@@ -1,4 +1,4 @@
-"""Expanding-window Walk-Forward Backtester with calibration and CLV analytics."""
+"""Expanding-window Walk-Forward Backtester with calibration, CLV, and line shopping."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ import pandas as pd
 from sklearn.metrics import log_loss
 
 from football_predictor.betting.devig import devig_odds
+from football_predictor.betting.line_shopping import (
+    bayesian_market_shrinkage,
+    evaluate_line_shopping,
+)
 from football_predictor.betting.strategy import evaluate_match_bets, select_best_value_bet
 from football_predictor.config import AppSettings
 from football_predictor.features.feature_store import get_feature_columns
@@ -36,11 +40,7 @@ def expected_calibration_error(
     probs: np.ndarray,
     n_bins: int = 10,
 ) -> tuple[float, list[dict[str, float | int]]]:
-    """Compute class-pooled Expected Calibration Error (ECE) and reliability diagram bins.
-
-    Evaluates all (match, outcome) predicted probabilities against their binary realizations,
-    which directly measures calibration across all three 1X2 betting markets.
-    """
+    """Compute class-pooled Expected Calibration Error (ECE) and reliability diagram bins."""
     y = np.asarray(y_true, dtype=np.int64)
     p = np.asarray(probs, dtype=np.float64)
     one_hot = np.zeros_like(p)
@@ -80,11 +80,7 @@ def compute_clv(
     closing_odds: float,
     closing_fair_prob: float | None = None,
 ) -> tuple[float, float]:
-    """Compute Closing Line Value (CLV): (raw_clv, novig_clv).
-
-    - raw_clv   = (taken_odds / closing_odds) - 1
-    - novig_clv = (closing_fair_prob * taken_odds) - 1
-    """
+    """Compute Closing Line Value (CLV): (raw_clv, novig_clv)."""
     raw_clv = float((taken_odds / closing_odds) - 1.0)
     novig_clv = (
         float(closing_fair_prob * taken_odds - 1.0) if closing_fair_prob is not None else raw_clv
@@ -92,8 +88,60 @@ def compute_clv(
     return raw_clv, novig_clv
 
 
+def _summarize_bet_ledger(
+    bets_df: pd.DataFrame,
+    init_bankroll: float,
+    final_bankroll: float,
+    max_drawdown: float,
+) -> dict[str, float | int]:
+    n_bets = len(bets_df)
+    if n_bets == 0:
+        return {
+            "initial_bankroll": init_bankroll,
+            "final_bankroll": round(final_bankroll, 2),
+            "n_bets": 0,
+            "win_rate_pct": 0.0,
+            "total_staked": 0.0,
+            "total_profit": 0.0,
+            "roi_pct": 0.0,
+            "yield_pct": 0.0,
+            "max_drawdown_pct": 0.0,
+            "avg_predicted_ev_pct": 0.0,
+            "avg_clv_raw_pct": 0.0,
+            "avg_clv_novig_pct": 0.0,
+            "pct_positive_clv": 0.0,
+        }
+
+    total_staked = float(bets_df["stake"].sum())
+    total_profit = float(bets_df["pnl"].sum())
+    win_rate = float(bets_df["won"].mean())
+    roi_pct = ((final_bankroll - init_bankroll) / init_bankroll) * 100.0
+    yield_pct = (total_profit / total_staked) * 100.0 if total_staked > 0 else 0.0
+    avg_ev = float(bets_df["expected_value"].mean()) * 100.0
+    valid_clv = bets_df["clv_raw"].dropna()
+    valid_novig = bets_df["clv_novig"].dropna()
+    avg_clv_raw = float(valid_clv.mean()) * 100.0 if len(valid_clv) else 0.0
+    avg_clv_novig = float(valid_novig.mean()) * 100.0 if len(valid_novig) else 0.0
+    pct_pos_clv = float((valid_clv > 0).mean()) * 100.0 if len(valid_clv) else 0.0
+    return {
+        "initial_bankroll": init_bankroll,
+        "final_bankroll": round(final_bankroll, 2),
+        "n_bets": int(n_bets),
+        "win_rate_pct": round(win_rate * 100.0, 2),
+        "total_staked": round(total_staked, 2),
+        "total_profit": round(total_profit, 2),
+        "roi_pct": round(roi_pct, 2),
+        "yield_pct": round(yield_pct, 2),
+        "max_drawdown_pct": round(max_drawdown * 100.0, 2),
+        "avg_predicted_ev_pct": round(avg_ev, 2),
+        "avg_clv_raw_pct": round(avg_clv_raw, 2),
+        "avg_clv_novig_pct": round(avg_clv_novig, 2),
+        "pct_positive_clv": round(pct_pos_clv, 2),
+    }
+
+
 class WalkForwardBacktester:
-    """Strict expanding-window walk-forward validation and bankroll simulation engine."""
+    """Strict expanding-window walk-forward validation comparing pure vs line-shopping."""
 
     def __init__(self, settings: AppSettings) -> None:
         self.settings = settings
@@ -121,8 +169,7 @@ class WalkForwardBacktester:
                 f"Need more than {n_test} seasons for walk-forward backtest; found {seasons}"
             )
         test_seasons = seasons[-n_test:]
-        test_mask = df["season"].astype(str).isin(test_seasons)
-        test_df = df.loc[test_mask].copy().reset_index(drop=True)
+        test_df = df.loc[df["season"].astype(str).isin(test_seasons)].copy().reset_index(drop=True)
 
         logger.info(
             "Starting Walk-Forward Backtest on seasons=%s (%d OOS matches, retrain every %d days)",
@@ -139,22 +186,38 @@ class WalkForwardBacktester:
         last_train_cutoff: date | None = None
         refit_history: list[dict[str, object]] = []
 
-        bankroll = float(self.settings.betting.initial_bankroll)
-        peak_bankroll = bankroll
-        max_drawdown = 0.0
+        init_br = float(self.settings.betting.initial_bankroll)
+        # Track 1: Pure Statistical Ensemble vs Pinnacle Sharp Open
+        br_pure = init_br
+        peak_pure = init_br
+        dd_pure = 0.0
+        # Track 2: Market-Anchored Bayesian Ensemble vs Best Available Bookmaker Line (MaxH/D/A)
+        br_shop = init_br
+        peak_shop = init_br
+        dd_shop = 0.0
 
         prediction_records: list[dict[str, object]] = []
-        bet_records: list[dict[str, object]] = []
-        equity_records: list[dict[str, object]] = [
+        pure_bet_records: list[dict[str, object]] = []
+        shop_bet_records: list[dict[str, object]] = []
+
+        first_date_str = str(test_df["match_date"].min())
+        equity_pure: list[dict[str, object]] = [
             {
-                "date": str(test_df["match_date"].min()),
-                "bankroll": bankroll,
+                "date": first_date_str,
+                "bankroll": init_br,
+                "drawdown_pct": 0.0,
+                "n_bets_cumulative": 0,
+            }
+        ]
+        equity_shop: list[dict[str, object]] = [
+            {
+                "date": first_date_str,
+                "bankroll": init_br,
                 "drawdown_pct": 0.0,
                 "n_bets_cumulative": 0,
             }
         ]
 
-        # Iterate strictly day-by-day over test dates
         for current_date, day_df in test_df.groupby("match_date", sort=True):
             needs_retrain = (
                 active_model is None
@@ -163,7 +226,6 @@ class WalkForwardBacktester:
             )
 
             if needs_retrain:
-                # CRITICAL ANTI-LEAKAGE GUARD: strictly match_date < current_date
                 train_slice = df.loc[df["match_date"] < current_date]
                 if len(train_slice) < self.settings.backtest.min_train_matches:
                     continue
@@ -188,6 +250,7 @@ class WalkForwardBacktester:
                         "cutoff_date": str(current_date),
                         "n_train": int(len(train_slice)),
                         "weight_dc": round(model.weight_dc_, 4),
+                        "market_shrinkage_w": round(model.market_shrinkage_w_, 4),
                         "dc_converged": bool(model.dc_model.converged_),
                         "dc_iters": int(model.dc_model.n_iter_),
                     }
@@ -195,10 +258,12 @@ class WalkForwardBacktester:
 
             assert active_model is not None
             p_ens_batch, p_dc_batch, p_gbm_batch = active_model.predict_components(day_df)
+            shrink_w = active_model.market_shrinkage_w_
 
-            # All bets on `current_date` are sized against start-of-day bankroll (no intra-day leak)
-            start_of_day_bankroll = bankroll
-            day_pnl = 0.0
+            sod_pure = br_pure
+            sod_shop = br_shop
+            day_pnl_pure = 0.0
+            day_pnl_shop = 0.0
 
             for idx, rec in enumerate(day_df.itertuples(index=False)):
                 p_ens = p_ens_batch[idx]
@@ -212,8 +277,13 @@ class WalkForwardBacktester:
                 c_d = float(rec.pscd)
                 c_a = float(rec.psca)
 
+                m_h = float(getattr(rec, "max_h", np.nan))
+                m_d = float(getattr(rec, "max_d", np.nan))
+                m_a = float(getattr(rec, "max_a", np.nan))
+
                 has_open = all(np.isfinite([o_h, o_d, o_a])) and min(o_h, o_d, o_a) > 1.0
                 has_close = all(np.isfinite([c_h, c_d, c_a])) and min(c_h, c_d, c_a) > 1.0
+                has_max = all(np.isfinite([m_h, m_d, m_a])) and min(m_h, m_d, m_a) > 1.0
 
                 p_mkt_open = (
                     devig_odds([o_h, o_d, o_a], method=self.settings.betting.devig_method)
@@ -224,6 +294,11 @@ class WalkForwardBacktester:
                     devig_odds([c_h, c_d, c_a], method=self.settings.betting.devig_method)
                     if has_close
                     else np.array([np.nan, np.nan, np.nan])
+                )
+                p_anchored = (
+                    bayesian_market_shrinkage(p_ens, p_mkt_open, model_weight=shrink_w)
+                    if has_open
+                    else p_ens
                 )
 
                 prediction_records.append(
@@ -238,6 +313,9 @@ class WalkForwardBacktester:
                         "p_ens_h": float(p_ens[0]),
                         "p_ens_d": float(p_ens[1]),
                         "p_ens_a": float(p_ens[2]),
+                        "p_anc_h": float(p_anchored[0]),
+                        "p_anc_d": float(p_anchored[1]),
+                        "p_anc_a": float(p_anchored[2]),
                         "p_dc_h": float(p_dc[0]),
                         "p_dc_d": float(p_dc[1]),
                         "p_dc_a": float(p_dc[2]),
@@ -253,109 +331,187 @@ class WalkForwardBacktester:
                         "open_h": o_h,
                         "open_d": o_d,
                         "open_a": o_a,
+                        "max_h": m_h,
+                        "max_d": m_d,
+                        "max_a": m_a,
                         "close_h": c_h,
                         "close_d": c_d,
                         "close_a": c_a,
                     }
                 )
 
-                if not has_open or start_of_day_bankroll <= 1.0:
-                    continue
-
-                signals = evaluate_match_bets(
-                    model_probs=p_ens,
-                    bookmaker_odds=[o_h, o_d, o_a],
-                    bankroll=start_of_day_bankroll,
-                    config=self.settings.betting,
-                )
-                chosen = select_best_value_bet(signals)
-                if chosen is None:
-                    continue
-
-                out_idx = OUTCOME_TO_IDX[chosen.outcome]
-                won = int(rec.target) == out_idx
-                stake = chosen.recommended_stake
-                pnl = stake * (chosen.bookmaker_odds - 1.0) if won else -stake
-                day_pnl += pnl
-
                 closing_arr = [c_h, c_d, c_a]
-                if has_close:
-                    raw_clv, novig_clv = compute_clv(
-                        taken_odds=chosen.bookmaker_odds,
-                        closing_odds=closing_arr[out_idx],
-                        closing_fair_prob=float(p_mkt_close[out_idx]),
-                    )
-                else:
-                    raw_clv, novig_clv = float("nan"), float("nan")
 
-                bet_records.append(
+                # Track 1: Pure Ensemble vs Pinnacle Sharp Open
+                if has_open and sod_pure > 1.0:
+                    signals = evaluate_match_bets(
+                        model_probs=p_ens,
+                        bookmaker_odds=[o_h, o_d, o_a],
+                        bankroll=sod_pure,
+                        config=self.settings.betting,
+                    )
+                    chosen = select_best_value_bet(signals)
+                    if chosen is not None:
+                        out_idx = OUTCOME_TO_IDX[chosen.outcome]
+                        won = int(rec.target) == out_idx
+                        stake = chosen.recommended_stake
+                        pnl = stake * (chosen.bookmaker_odds - 1.0) if won else -stake
+                        day_pnl_pure += pnl
+                        raw_clv, novig_clv = (
+                            compute_clv(
+                                chosen.bookmaker_odds,
+                                closing_arr[out_idx],
+                                float(p_mkt_close[out_idx]),
+                            )
+                            if has_close
+                            else (float("nan"), float("nan"))
+                        )
+                        pure_bet_records.append(
+                            {
+                                "match_id": rec.match_id,
+                                "season": str(rec.season),
+                                "match_date": current_date,
+                                "home_team": rec.home_team,
+                                "away_team": rec.away_team,
+                                "outcome_bet": chosen.outcome,
+                                "actual_ftr": rec.ftr,
+                                "won": bool(won),
+                                "model_prob": chosen.model_prob,
+                                "market_fair_prob": chosen.market_fair_prob,
+                                "odds_taken": chosen.bookmaker_odds,
+                                "closing_odds": closing_arr[out_idx] if has_close else np.nan,
+                                "expected_value": chosen.expected_value,
+                                "stake_fraction": chosen.stake_fraction,
+                                "stake": stake,
+                                "pnl": pnl,
+                                "clv_raw": raw_clv,
+                                "clv_novig": novig_clv,
+                            }
+                        )
+
+                # Track 2: Market-Anchored Bayesian Ensemble vs Best Soft Line (MaxH/D/A)
+                if has_open and has_max and sod_shop > 1.0:
+                    shop_signals = evaluate_line_shopping(
+                        model_probs=p_ens,
+                        sharp_odds=[o_h, o_d, o_a],
+                        bookmakers={"Best Market (Max)": {"H": m_h, "D": m_d, "A": m_a}},
+                        bankroll=sod_shop,
+                        config=self.settings.betting,
+                        model_weight=shrink_w,
+                    )
+                    qualifying = [
+                        s for s in shop_signals if s.is_value_bet and s.stake_fraction > 0.0
+                    ]
+                    if qualifying:
+                        best_shop = max(qualifying, key=lambda s: s.expected_value)
+                        out_idx = OUTCOME_TO_IDX[best_shop.outcome]
+                        won = int(rec.target) == out_idx
+                        stake = best_shop.recommended_stake
+                        pnl = stake * (best_shop.best_odds - 1.0) if won else -stake
+                        day_pnl_shop += pnl
+                        raw_clv, novig_clv = (
+                            compute_clv(
+                                best_shop.best_odds,
+                                closing_arr[out_idx],
+                                float(p_mkt_close[out_idx]),
+                            )
+                            if has_close
+                            else (float("nan"), float("nan"))
+                        )
+                        shop_bet_records.append(
+                            {
+                                "match_id": rec.match_id,
+                                "season": str(rec.season),
+                                "match_date": current_date,
+                                "home_team": rec.home_team,
+                                "away_team": rec.away_team,
+                                "outcome_bet": best_shop.outcome,
+                                "actual_ftr": rec.ftr,
+                                "won": bool(won),
+                                "anchored_prob": best_shop.anchored_fair_prob,
+                                "sharp_fair_prob": best_shop.sharp_fair_prob,
+                                "odds_taken": best_shop.best_odds,
+                                "sharp_open_odds": best_shop.sharp_odds,
+                                "closing_odds": closing_arr[out_idx] if has_close else np.nan,
+                                "expected_value": best_shop.expected_value,
+                                "stake_fraction": best_shop.stake_fraction,
+                                "stake": stake,
+                                "pnl": pnl,
+                                "clv_raw": raw_clv,
+                                "clv_novig": novig_clv,
+                            }
+                        )
+
+            if day_pnl_pure != 0.0:
+                br_pure = max(0.0, br_pure + day_pnl_pure)
+                peak_pure = max(peak_pure, br_pure)
+                dd = (peak_pure - br_pure) / peak_pure if peak_pure > 0 else 0.0
+                dd_pure = max(dd_pure, dd)
+                equity_pure.append(
                     {
-                        "match_id": rec.match_id,
-                        "season": str(rec.season),
-                        "match_date": current_date,
-                        "home_team": rec.home_team,
-                        "away_team": rec.away_team,
-                        "outcome_bet": chosen.outcome,
-                        "actual_ftr": rec.ftr,
-                        "won": bool(won),
-                        "model_prob": chosen.model_prob,
-                        "market_fair_prob": chosen.market_fair_prob,
-                        "odds_taken": chosen.bookmaker_odds,
-                        "closing_odds": closing_arr[out_idx] if has_close else np.nan,
-                        "expected_value": chosen.expected_value,
-                        "stake_fraction": chosen.stake_fraction,
-                        "stake": stake,
-                        "pnl": pnl,
-                        "clv_raw": raw_clv,
-                        "clv_novig": novig_clv,
+                        "date": str(current_date),
+                        "bankroll": round(br_pure, 2),
+                        "drawdown_pct": round(dd * 100.0, 3),
+                        "n_bets_cumulative": len(pure_bet_records),
                     }
                 )
 
-            if day_pnl != 0.0:
-                bankroll = max(0.0, bankroll + day_pnl)
-                peak_bankroll = max(peak_bankroll, bankroll)
-                dd = (peak_bankroll - bankroll) / peak_bankroll if peak_bankroll > 0 else 0.0
-                max_drawdown = max(max_drawdown, dd)
-                equity_records.append(
+            if day_pnl_shop != 0.0:
+                br_shop = max(0.0, br_shop + day_pnl_shop)
+                peak_shop = max(peak_shop, br_shop)
+                dd_s = (peak_shop - br_shop) / peak_shop if peak_shop > 0 else 0.0
+                dd_shop = max(dd_shop, dd_s)
+                equity_shop.append(
                     {
                         "date": str(current_date),
-                        "bankroll": round(bankroll, 2),
-                        "drawdown_pct": round(dd * 100.0, 3),
-                        "n_bets_cumulative": len(bet_records),
+                        "bankroll": round(br_shop, 2),
+                        "drawdown_pct": round(dd_s * 100.0, 3),
+                        "n_bets_cumulative": len(shop_bet_records),
                     }
                 )
 
         preds_df = pd.DataFrame(prediction_records)
-        bets_df = pd.DataFrame(bet_records)
-        equity_df = pd.DataFrame(equity_records)
+        pure_bets_df = pd.DataFrame(pure_bet_records)
+        shop_bets_df = pd.DataFrame(shop_bet_records)
+        equity_pure_df = pd.DataFrame(equity_pure)
+        equity_shop_df = pd.DataFrame(equity_shop)
 
         report = self._compile_report(
             preds_df=preds_df,
-            bets_df=bets_df,
-            equity_df=equity_df,
+            pure_bets_df=pure_bets_df,
+            shop_bets_df=shop_bets_df,
+            equity_pure_df=equity_pure_df,
             test_seasons=test_seasons,
             refit_history=refit_history,
-            final_bankroll=bankroll,
-            max_drawdown=max_drawdown,
+            final_pure=br_pure,
+            max_dd_pure=dd_pure,
+            final_shop=br_shop,
+            max_dd_shop=dd_shop,
         )
 
         if save_artifacts:
-            self._save_artifacts(report, preds_df, bets_df, equity_df)
+            self._save_artifacts(
+                report, preds_df, pure_bets_df, shop_bets_df, equity_pure_df, equity_shop_df
+            )
 
         return report
 
     def _compile_report(
         self,
         preds_df: pd.DataFrame,
-        bets_df: pd.DataFrame,
-        equity_df: pd.DataFrame,
+        pure_bets_df: pd.DataFrame,
+        shop_bets_df: pd.DataFrame,
+        equity_pure_df: pd.DataFrame,
         test_seasons: list[str],
         refit_history: list[dict[str, object]],
-        final_bankroll: float,
-        max_drawdown: float,
+        final_pure: float,
+        max_dd_pure: float,
+        final_shop: float,
+        max_dd_shop: float,
     ) -> dict[str, object]:
         y_true = preds_df["target"].to_numpy(dtype=np.int64)
         p_ens = preds_df[["p_ens_h", "p_ens_d", "p_ens_a"]].to_numpy(dtype=np.float64)
+        p_anc = preds_df[["p_anc_h", "p_anc_d", "p_anc_a"]].to_numpy(dtype=np.float64)
         p_dc = preds_df[["p_dc_h", "p_dc_d", "p_dc_a"]].to_numpy(dtype=np.float64)
         p_gbm = preds_df[["p_gbm_h", "p_gbm_d", "p_gbm_a"]].to_numpy(dtype=np.float64)
 
@@ -369,50 +525,54 @@ class WalkForwardBacktester:
         ].to_numpy()
 
         ece_ens, reliability_ens = expected_calibration_error(y_true, p_ens, n_bins=10)
+        ece_anc, reliability_anc = expected_calibration_error(y_true, p_anc, n_bins=10)
         ece_mkt, reliability_mkt = expected_calibration_error(
             y_true[valid_open.to_numpy()], p_open, n_bins=10
         )
 
         init_br = float(self.settings.betting.initial_bankroll)
-        n_bets = len(bets_df)
-        if n_bets > 0:
-            total_staked = float(bets_df["stake"].sum())
-            total_profit = float(bets_df["pnl"].sum())
-            win_rate = float(bets_df["won"].mean())
-            roi_pct = ((final_bankroll - init_br) / init_br) * 100.0
-            yield_pct = (total_profit / total_staked) * 100.0 if total_staked > 0 else 0.0
-            avg_ev = float(bets_df["expected_value"].mean()) * 100.0
-            valid_clv = bets_df["clv_raw"].dropna()
-            valid_novig_clv = bets_df["clv_novig"].dropna()
-            avg_clv_raw = float(valid_clv.mean()) * 100.0 if len(valid_clv) else 0.0
-            avg_clv_novig = float(valid_novig_clv.mean()) * 100.0 if len(valid_novig_clv) else 0.0
-            pct_pos_clv = float((valid_clv > 0).mean()) * 100.0 if len(valid_clv) else 0.0
-        else:
-            total_staked = total_profit = win_rate = roi_pct = yield_pct = 0.0
-            avg_ev = avg_clv_raw = avg_clv_novig = pct_pos_clv = 0.0
+        betting_pure = _summarize_bet_ledger(pure_bets_df, init_br, final_pure, max_dd_pure)
+        betting_shop = _summarize_bet_ledger(shop_bets_df, init_br, final_shop, max_dd_shop)
 
         per_season: list[dict[str, object]] = []
         for s in test_seasons:
             sub = preds_df.loc[preds_df["season"] == s]
             y_s = sub["target"].to_numpy(dtype=np.int64)
             p_s = sub[["p_ens_h", "p_ens_d", "p_ens_a"]].to_numpy()
+            p_a_s = sub[["p_anc_h", "p_anc_d", "p_anc_a"]].to_numpy()
             sub_open = sub["p_mkt_open_h"].notna()
             p_o = sub.loc[sub_open, ["p_mkt_open_h", "p_mkt_open_d", "p_mkt_open_a"]].to_numpy()
-            b_s = bets_df.loc[bets_df["season"] == s] if n_bets > 0 else pd.DataFrame()
-            staked_s = float(b_s["stake"].sum()) if len(b_s) else 0.0
-            pnl_s = float(b_s["pnl"].sum()) if len(b_s) else 0.0
+
+            b_pure = (
+                pure_bets_df.loc[pure_bets_df["season"] == s]
+                if len(pure_bets_df)
+                else pd.DataFrame()
+            )
+            b_shop = (
+                shop_bets_df.loc[shop_bets_df["season"] == s]
+                if len(shop_bets_df)
+                else pd.DataFrame()
+            )
+            staked_p = float(b_pure["stake"].sum()) if len(b_pure) else 0.0
+            pnl_p = float(b_pure["pnl"].sum()) if len(b_pure) else 0.0
+            staked_s = float(b_shop["stake"].sum()) if len(b_shop) else 0.0
+            pnl_s = float(b_shop["pnl"].sum()) if len(b_shop) else 0.0
+
             per_season.append(
                 {
                     "season": s,
                     "n_matches": int(len(sub)),
                     "log_loss_ensemble": round(float(log_loss(y_s, p_s, labels=[0, 1, 2])), 5),
+                    "log_loss_anchored": round(float(log_loss(y_s, p_a_s, labels=[0, 1, 2])), 5),
                     "log_loss_market_open": round(
                         float(log_loss(y_s[sub_open.to_numpy()], p_o, labels=[0, 1, 2])), 5
                     ),
                     "brier_ensemble": round(multiclass_brier_score(y_s, p_s), 5),
-                    "n_bets": int(len(b_s)),
-                    "pnl": round(pnl_s, 2),
-                    "yield_pct": round((pnl_s / staked_s) * 100.0, 2) if staked_s > 0 else 0.0,
+                    "pure_bets": int(len(b_pure)),
+                    "pure_yield_pct": round((pnl_p / staked_p) * 100.0, 2) if staked_p > 0 else 0.0,
+                    "shop_bets": int(len(b_shop)),
+                    "shop_pnl": round(pnl_s, 2),
+                    "shop_yield_pct": round((pnl_s / staked_s) * 100.0, 2) if staked_s > 0 else 0.0,
                 }
             )
 
@@ -423,6 +583,7 @@ class WalkForwardBacktester:
             "retrain_interval_days": self.settings.backtest.retrain_interval_days,
             "calibration_metrics": {
                 "log_loss_ensemble": round(float(log_loss(y_true, p_ens, labels=[0, 1, 2])), 5),
+                "log_loss_anchored": round(float(log_loss(y_true, p_anc, labels=[0, 1, 2])), 5),
                 "log_loss_dixon_coles": round(float(log_loss(y_true, p_dc, labels=[0, 1, 2])), 5),
                 "log_loss_gbm": round(float(log_loss(y_true, p_gbm, labels=[0, 1, 2])), 5),
                 "log_loss_market_open": round(
@@ -432,6 +593,7 @@ class WalkForwardBacktester:
                     float(log_loss(y_true[valid_close.to_numpy()], p_close, labels=[0, 1, 2])), 5
                 ),
                 "brier_ensemble": round(multiclass_brier_score(y_true, p_ens), 5),
+                "brier_anchored": round(multiclass_brier_score(y_true, p_anc), 5),
                 "brier_dixon_coles": round(multiclass_brier_score(y_true, p_dc), 5),
                 "brier_gbm": round(multiclass_brier_score(y_true, p_gbm), 5),
                 "brier_market_open": round(
@@ -441,36 +603,27 @@ class WalkForwardBacktester:
                     multiclass_brier_score(y_true[valid_close.to_numpy()], p_close), 5
                 ),
                 "ece_ensemble": round(ece_ens, 5),
+                "ece_anchored": round(ece_anc, 5),
                 "ece_market_open": round(ece_mkt, 5),
             },
-            "betting_metrics": {
-                "initial_bankroll": init_br,
-                "final_bankroll": round(final_bankroll, 2),
-                "n_bets": n_bets,
-                "win_rate_pct": round(win_rate * 100.0, 2),
-                "total_staked": round(total_staked, 2),
-                "total_profit": round(total_profit, 2),
-                "roi_pct": round(roi_pct, 2),
-                "yield_pct": round(yield_pct, 2),
-                "max_drawdown_pct": round(max_drawdown * 100.0, 2),
-                "avg_predicted_ev_pct": round(avg_ev, 2),
-                "avg_clv_raw_pct": round(avg_clv_raw, 2),
-                "avg_clv_novig_pct": round(avg_clv_novig, 2),
-                "pct_positive_clv": round(pct_pos_clv, 2),
-            },
+            "betting_metrics": betting_pure,
+            "line_shopping_metrics": betting_shop,
             "per_season": per_season,
             "reliability_diagram_ensemble": reliability_ens,
+            "reliability_diagram_anchored": reliability_anc,
             "reliability_diagram_market": reliability_mkt,
             "refit_history": refit_history,
-            "equity_curve_points": len(equity_df),
+            "equity_curve_points": len(equity_pure_df),
         }
 
     def _save_artifacts(
         self,
         report: dict[str, object],
         preds_df: pd.DataFrame,
-        bets_df: pd.DataFrame,
-        equity_df: pd.DataFrame,
+        pure_bets_df: pd.DataFrame,
+        shop_bets_df: pd.DataFrame,
+        equity_pure_df: pd.DataFrame,
+        equity_shop_df: pd.DataFrame,
     ) -> None:
         out_dir: Path = self.settings.paths.artifacts_dir
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -478,6 +631,8 @@ class WalkForwardBacktester:
         report_path = out_dir / "backtest_report.json"
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         preds_df.to_parquet(out_dir / "backtest_predictions.parquet", index=False)
-        bets_df.to_parquet(out_dir / "backtest_bets.parquet", index=False)
-        equity_df.to_parquet(out_dir / "backtest_equity_curve.parquet", index=False)
-        logger.info("Saved backtest artifacts -> %s", out_dir)
+        pure_bets_df.to_parquet(out_dir / "backtest_bets.parquet", index=False)
+        shop_bets_df.to_parquet(out_dir / "backtest_line_shopping_bets.parquet", index=False)
+        equity_pure_df.to_parquet(out_dir / "backtest_equity_curve.parquet", index=False)
+        equity_shop_df.to_parquet(out_dir / "backtest_line_shopping_equity.parquet", index=False)
+        logger.info("Saved backtest artifacts (pure + line shopping) -> %s", out_dir)

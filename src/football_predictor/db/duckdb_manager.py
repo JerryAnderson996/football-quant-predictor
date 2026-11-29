@@ -10,6 +10,57 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+_SILVER_MATCHES_COLUMNS: list[tuple[str, str]] = [
+    ("match_id", "VARCHAR PRIMARY KEY"),
+    ("league", "VARCHAR NOT NULL"),
+    ("season", "VARCHAR NOT NULL"),
+    ("match_date", "DATE NOT NULL"),
+    ("match_timestamp", "TIMESTAMP NOT NULL"),
+    ("home_team_id", "VARCHAR NOT NULL"),
+    ("away_team_id", "VARCHAR NOT NULL"),
+    ("home_team", "VARCHAR NOT NULL"),
+    ("away_team", "VARCHAR NOT NULL"),
+    ("fthg", "INTEGER NOT NULL"),
+    ("ftag", "INTEGER NOT NULL"),
+    ("hthg", "DOUBLE"),
+    ("htag", "DOUBLE"),
+    ("ftr", "VARCHAR NOT NULL"),
+    ("hs", "DOUBLE"),
+    ("as_", "DOUBLE"),
+    ("hst", "DOUBLE"),
+    ("ast", "DOUBLE"),
+    ("xg_home", "DOUBLE"),
+    ("xg_away", "DOUBLE"),
+    ("xg_source", "VARCHAR"),
+    ("psh", "DOUBLE"),
+    ("psd", "DOUBLE"),
+    ("psa", "DOUBLE"),
+    ("avg_h", "DOUBLE"),
+    ("avg_d", "DOUBLE"),
+    ("avg_a", "DOUBLE"),
+    ("b365_h", "DOUBLE"),
+    ("b365_d", "DOUBLE"),
+    ("b365_a", "DOUBLE"),
+    ("max_h", "DOUBLE"),
+    ("max_d", "DOUBLE"),
+    ("max_a", "DOUBLE"),
+    ("psch", "DOUBLE"),
+    ("pscd", "DOUBLE"),
+    ("psca", "DOUBLE"),
+    ("max_ch", "DOUBLE"),
+    ("max_cd", "DOUBLE"),
+    ("max_ca", "DOUBLE"),
+    ("avg_ch", "DOUBLE"),
+    ("avg_cd", "DOUBLE"),
+    ("avg_ca", "DOUBLE"),
+    ("b365_over_25", "DOUBLE"),
+    ("b365_under_25", "DOUBLE"),
+    ("max_over_25", "DOUBLE"),
+    ("max_under_25", "DOUBLE"),
+    ("source_file", "VARCHAR"),
+    ("ingested_at", "VARCHAR"),
+]
+
 
 class DuckDBManager:
     """Manages Bronze/Silver/Gold schemas, tables, views, and Parquet exports in DuckDB."""
@@ -23,7 +74,12 @@ class DuckDBManager:
         return duckdb.connect(str(self.db_path))
 
     def _init_schemas(self) -> None:
-        """Ensure Medallion tables exist with primary keys and clean types."""
+        """Ensure Medallion tables exist with up-to-date columns and primary keys."""
+        expected_cols = [c[0] for c in _SILVER_MATCHES_COLUMNS]
+        cols_ddl = ",\n                    ".join(
+            f"{name} {dtype}" for name, dtype in _SILVER_MATCHES_COLUMNS
+        )
+
         with self._connect() as con:
             con.execute(
                 """
@@ -33,44 +89,44 @@ class DuckDBManager:
                 );
                 """
             )
+
+            # Schema evolution check: recreate silver_matches cleanly if new columns were added
+            existing = con.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_name = 'silver_matches'
+                ORDER BY ordinal_position
+                """
+            ).fetchall()
+            existing_cols = [row[0] for row in existing]
+            if existing_cols and existing_cols != expected_cols:
+                logger.info("Migrating silver_matches schema to include xG & multi-bookmaker odds.")
+                con.execute("DROP VIEW IF EXISTS v_silver_matches;")
+                con.execute("DROP TABLE IF EXISTS silver_matches;")
+
+            con.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS silver_matches (
+                    {cols_ddl}
+                );
+                """
+            )
+
             con.execute(
                 """
-                CREATE TABLE IF NOT EXISTS silver_matches (
-                    match_id VARCHAR PRIMARY KEY,
-                    league VARCHAR NOT NULL,
+                CREATE TABLE IF NOT EXISTS silver_cup_matches (
+                    event_id VARCHAR PRIMARY KEY,
+                    competition VARCHAR NOT NULL,
                     season VARCHAR NOT NULL,
                     match_date DATE NOT NULL,
-                    match_timestamp TIMESTAMP NOT NULL,
                     home_team_id VARCHAR NOT NULL,
                     away_team_id VARCHAR NOT NULL,
                     home_team VARCHAR NOT NULL,
                     away_team VARCHAR NOT NULL,
-                    fthg INTEGER NOT NULL,
-                    ftag INTEGER NOT NULL,
-                    hthg DOUBLE,
-                    htag DOUBLE,
-                    ftr VARCHAR NOT NULL,
-                    hs DOUBLE,
-                    as_ DOUBLE,
-                    hst DOUBLE,
-                    ast DOUBLE,
-                    psh DOUBLE,
-                    psd DOUBLE,
-                    psa DOUBLE,
-                    avg_h DOUBLE,
-                    avg_d DOUBLE,
-                    avg_a DOUBLE,
-                    b365_h DOUBLE,
-                    b365_d DOUBLE,
-                    b365_a DOUBLE,
-                    psch DOUBLE,
-                    pscd DOUBLE,
-                    psca DOUBLE,
-                    avg_ch DOUBLE,
-                    avg_cd DOUBLE,
-                    avg_ca DOUBLE,
-                    source_file VARCHAR,
-                    ingested_at VARCHAR
+                    is_european BOOLEAN NOT NULL,
+                    is_domestic_cup BOOLEAN NOT NULL,
+                    status VARCHAR NOT NULL
                 );
                 """
             )
@@ -85,10 +141,17 @@ class DuckDBManager:
             logger.warning("Attempted to upsert an empty matches DataFrame.")
             return 0
 
-        home_teams = matches_df[["home_team_id", "home_team"]].rename(
+        expected_cols = [c[0] for c in _SILVER_MATCHES_COLUMNS]
+        ordered_df = matches_df.copy()
+        for col in expected_cols:
+            if col not in ordered_df.columns:
+                ordered_df[col] = None
+        ordered_df = ordered_df[expected_cols]
+
+        home_teams = ordered_df[["home_team_id", "home_team"]].rename(
             columns={"home_team_id": "team_id", "home_team": "canonical_name"}
         )
-        away_teams = matches_df[["away_team_id", "away_team"]].rename(
+        away_teams = ordered_df[["away_team_id", "away_team"]].rename(
             columns={"away_team_id": "team_id", "away_team": "canonical_name"}
         )
         teams_df = (
@@ -108,7 +171,7 @@ class DuckDBManager:
             )
             con.unregister("_incoming_teams")
 
-            con.register("_incoming_matches", matches_df)
+            con.register("_incoming_matches", ordered_df)
             con.execute(
                 """
                 INSERT OR REPLACE INTO silver_matches
@@ -117,7 +180,6 @@ class DuckDBManager:
             )
             con.unregister("_incoming_matches")
 
-            # Clean analytical view ordered chronologically
             con.execute(
                 """
                 CREATE OR REPLACE VIEW v_silver_matches AS
@@ -144,6 +206,30 @@ class DuckDBManager:
 
         logger.info("Silver DuckDB updated: %d total matches across %d teams", count, len(teams_df))
         return int(count)
+
+    def upsert_cup_matches(self, cup_df: pd.DataFrame) -> int:
+        """Load European Cup & Coppa Italia fixtures into Silver DuckDB."""
+        if cup_df.empty:
+            return 0
+        with self._connect() as con:
+            con.register("_incoming_cups", cup_df)
+            con.execute(
+                """
+                INSERT OR REPLACE INTO silver_cup_matches
+                SELECT * FROM _incoming_cups;
+                """
+            )
+            con.unregister("_incoming_cups")
+            count = con.execute("SELECT COUNT(*) FROM silver_cup_matches").fetchone()[0]
+        logger.info("Silver cup schedule updated: %d total cross-competition fixtures", count)
+        return int(count)
+
+    def read_cup_matches(self) -> pd.DataFrame:
+        """Read European & domestic cup matches ordered chronologically."""
+        with self._connect() as con:
+            return con.execute(
+                "SELECT * FROM silver_cup_matches ORDER BY match_date ASC, event_id ASC"
+            ).df()
 
     def read_silver_matches(
         self,
@@ -193,7 +279,7 @@ class DuckDBManager:
         logger.info("Registered DuckDB view 'gold_features' -> %s", parquet_path)
 
     def get_season_summary(self) -> pd.DataFrame:
-        """Return per-season match counts and date spans for data quality auditing."""
+        """Return per-season match counts, xG coverage, and odds coverage for auditing."""
         query = """
             SELECT
                 league,
@@ -201,10 +287,15 @@ class DuckDBManager:
                 COUNT(*) AS n_matches,
                 MIN(match_date) AS first_date,
                 MAX(match_date) AS last_date,
+                SUM(CASE WHEN xg_source = 'football_data' THEN 1 ELSE 0 END) AS n_real_xg,
                 SUM(
                     CASE WHEN psh IS NOT NULL AND psd IS NOT NULL AND psa IS NOT NULL
                     THEN 1 ELSE 0 END
-                ) AS n_with_open_odds,
+                ) AS n_with_sharp_open,
+                SUM(
+                    CASE WHEN max_h IS NOT NULL AND max_d IS NOT NULL AND max_a IS NOT NULL
+                    THEN 1 ELSE 0 END
+                ) AS n_with_max_odds,
                 SUM(
                     CASE WHEN psch IS NOT NULL AND pscd IS NOT NULL AND psca IS NOT NULL
                     THEN 1 ELSE 0 END

@@ -92,6 +92,8 @@ def test_mutating_match_at_t_never_changes_features_at_or_before_t_but_changes_t
     mutated_silver.loc[target_mask, "ftr"] = "A"
     mutated_silver.loc[target_mask, "hst"] = 0.0
     mutated_silver.loc[target_mask, "ast"] = 25.0
+    mutated_silver.loc[target_mask, "xg_home"] = 0.05
+    mutated_silver.loc[target_mask, "xg_away"] = 5.40
 
     gold_base = store.build_features(base_silver)
     gold_mut = store.build_features(mutated_silver)
@@ -216,12 +218,21 @@ def test_no_post_match_or_target_columns_in_feature_list() -> None:
         "ftag",
         "hthg",
         "htag",
+        "xg_home",
+        "xg_away",
+        "xg_source",
         "ftr",
         "target",
         "hs",
         "as_",
         "hst",
         "ast",
+        "max_h",
+        "max_d",
+        "max_a",
+        "max_ch",
+        "max_cd",
+        "max_ca",
         "psch",
         "pscd",
         "psca",

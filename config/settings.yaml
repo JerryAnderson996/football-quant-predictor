@@ -18,7 +18,7 @@ paths:
 ingestion:
   football_data_base_url: "https://www.football-data.co.uk/mmz4281"
   league_code: "I1"
-  # Last 6 completed Serie A seasons (2020/21 through 2025/26)
+  # 6 completed Serie A seasons (2020/21-2025/26) + current live season (2026/27)
   seasons:
     - "2021"
     - "2122"
@@ -26,12 +26,35 @@ ingestion:
     - "2324"
     - "2425"
     - "2526"
+    - "2627"
   request_timeout_seconds: 20.0
   club_elo:
     enabled: false
     base_url: "http://api.clubelo.com"
     cache_dir: "data/bronze/club_elo_cache"
     timeout_seconds: 8.0
+  european_schedule:
+    enabled: true
+    base_url: "https://site.api.espn.com/apis/site/v2/sports/soccer"
+    cache_dir: "data/bronze/cups_cache"
+    seasons: [2020, 2021, 2022, 2023, 2024, 2025, 2026]
+    timeout_seconds: 12.0
+  availability:
+    api_football_base_url: "https://v3.football.api-sports.io"
+    api_football_league_id: 135
+    cache_dir: "data/bronze/availability_cache"
+    cache_ttl_minutes: 30
+    timeout_seconds: 12.0
+  odds_api:
+    base_url: "https://api.the-odds-api.com/v4"
+    sport_key: "soccer_italy_serie_a"
+    cl_sport_key: "soccer_uefa_champs_league"
+    regions: "eu,uk"
+    markets: "h2h,totals"
+    sharp_bookmaker: "pinnacle"
+    cache_dir: "data/bronze/odds_cache"
+    cache_ttl_minutes: 15
+    timeout_seconds: 12.0
 
 features:
   ema_spans: [5, 10]
@@ -66,6 +89,8 @@ models:
 betting:
   devig_method: "power"
   min_ev_threshold: 0.03
+  line_shopping_min_ev: 0.02
+  market_shrinkage_model_weight: 0.20
   kelly_fraction: 0.25
   max_stake_fraction: 0.03
   initial_bankroll: 1000.0
@@ -73,7 +98,7 @@ betting:
   max_odds: 15.0
 
 backtest:
-  n_test_seasons: 2
+  n_test_seasons: 3
   retrain_interval_days: 28
   min_train_matches: 600
   odds_source: "pinnacle_open"

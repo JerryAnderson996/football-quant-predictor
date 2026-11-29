@@ -1,4 +1,4 @@
-"""Downloader and normalizer for historical football-data.co.uk match and odds CSVs."""
+"""Downloader and normalizer for historical football-data.co.uk match, xG, and odds CSVs."""
 
 from __future__ import annotations
 
@@ -57,6 +57,19 @@ def _coalesce_numeric(df: pd.DataFrame, candidates: list[str]) -> pd.Series:
     return result
 
 
+def estimate_shots_xg_proxy(shots: pd.Series, shots_on_target: pd.Series) -> pd.Series:
+    """Deterministic, strictly match-local shot-to-xG proxy when provider xG is absent.
+
+    Uses domain-standard Serie A conversion priors (~0.29 xG per shot on target,
+    ~0.055 xG per off-target shot). Depends strictly on that match's own shot counts
+    (zero cross-match or future lookahead).
+    """
+    sot = shots_on_target.astype("float64")
+    off_target = (shots.astype("float64") - sot).clip(lower=0.0)
+    proxy = 0.29 * sot + 0.055 * off_target
+    return proxy.clip(lower=0.05, upper=5.50)
+
+
 class FootballDataIngestor:
     """Fetches raw seasonal CSVs into Bronze and produces normalized Silver DataFrames."""
 
@@ -85,7 +98,7 @@ class FootballDataIngestor:
     )
     def _fetch_bytes(self, url: str) -> bytes:
         """Download CSV content with redirect support and retries."""
-        headers = {"User-Agent": "football-quant-predictor/0.1 (+https://github.com/quant-sports)"}
+        headers = {"User-Agent": "football-quant-predictor/0.2 (+https://github.com/quant-sports)"}
         timeout = self.settings.ingestion.request_timeout_seconds
         with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
             response = client.get(url)
@@ -118,8 +131,12 @@ class FootballDataIngestor:
         """Download all configured seasons for the active league."""
         league = self.settings.ingestion.league_code
         paths: list[tuple[str, Path]] = []
-        for season in self.settings.ingestion.seasons:
-            csv_path = self.download_season(season, league_code=league, force=force)
+        seasons = self.settings.ingestion.seasons
+        latest_season = seasons[-1] if seasons else ""
+        for season in seasons:
+            # Always refresh the latest (potentially in-progress) season when force=True
+            refresh = force or (season == latest_season and not self.bronze_path(season).exists())
+            csv_path = self.download_season(season, league_code=league, force=refresh)
             paths.append((season, csv_path))
         return paths
 
@@ -133,7 +150,6 @@ class FootballDataIngestor:
         league = (league_code or self.settings.ingestion.league_code).upper()
         raw = pd.read_csv(csv_path, encoding="utf-8-sig", on_bad_lines="skip")
 
-        # Drop empty trailing rows common in football-data.co.uk exports
         required_cols = ["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]
         missing_req = [c for c in required_cols if c not in raw.columns]
         if missing_req:
@@ -152,7 +168,6 @@ class FootballDataIngestor:
             df["match_date"].astype(str) + " " + kickoff.astype(str),
             errors="coerce",
         )
-        # Fallback timestamp if any time failed to parse
         fallback_ts = pd.to_datetime(df["match_date"].astype(str) + " 15:00")
         df["match_timestamp"] = match_ts.fillna(fallback_ts)
 
@@ -172,6 +187,21 @@ class FootballDataIngestor:
         ftag = ftag.loc[valid_goals].astype("int64")
 
         result_series = np.where(fthg > ftag, "H", np.where(fthg == ftag, "D", "A"))
+
+        hs = _to_numeric(df, "HS")
+        as_ = _to_numeric(df, "AS")
+        hst = _to_numeric(df, "HST")
+        ast = _to_numeric(df, "AST")
+
+        # Real provider xG when available (e.g., 2627+), else deterministic match-local shot proxy
+        raw_hxg = _to_numeric(df, "HxG")
+        raw_axg = _to_numeric(df, "AxG")
+        proxy_hxg = estimate_shots_xg_proxy(hs, hst)
+        proxy_axg = estimate_shots_xg_proxy(as_, ast)
+        has_real_xg = raw_hxg.notna() & raw_axg.notna()
+        xg_home = raw_hxg.where(has_real_xg, proxy_hxg)
+        xg_away = raw_axg.where(has_real_xg, proxy_axg)
+        xg_source = np.where(has_real_xg, "football_data", "shots_proxy")
 
         match_ids = [
             build_match_id(league, season, m_date, h_id, a_id)
@@ -196,35 +226,56 @@ class FootballDataIngestor:
                 "hthg": _to_numeric(df, "HTHG").values,
                 "htag": _to_numeric(df, "HTAG").values,
                 "ftr": result_series,
-                "hs": _to_numeric(df, "HS").values,
-                "as_": _to_numeric(df, "AS").values,
-                "hst": _to_numeric(df, "HST").values,
-                "ast": _to_numeric(df, "AST").values,
-                # Opening odds: Pinnacle (PSH/PSD/PSA), Market Average (AvgH/AvgD/AvgA), Bet365
-                "psh": _coalesce_numeric(df, ["PSH", "AvgH", "B365H"]).values,
-                "psd": _coalesce_numeric(df, ["PSD", "AvgD", "B365D"]).values,
-                "psa": _coalesce_numeric(df, ["PSA", "AvgA", "B365A"]).values,
+                "hs": hs.values,
+                "as_": as_.values,
+                "hst": hst.values,
+                "ast": ast.values,
+                "xg_home": xg_home.values,
+                "xg_away": xg_away.values,
+                "xg_source": xg_source,
+                # Sharp opening odds: Pinnacle -> Betfair Exchange -> Market Avg -> Bet365
+                "psh": _coalesce_numeric(df, ["PSH", "BFEH", "AvgH", "B365H"]).values,
+                "psd": _coalesce_numeric(df, ["PSD", "BFED", "AvgD", "B365D"]).values,
+                "psa": _coalesce_numeric(df, ["PSA", "BFEA", "AvgA", "B365A"]).values,
                 "avg_h": _coalesce_numeric(df, ["AvgH", "B365H"]).values,
                 "avg_d": _coalesce_numeric(df, ["AvgD", "B365D"]).values,
                 "avg_a": _coalesce_numeric(df, ["AvgA", "B365A"]).values,
                 "b365_h": _to_numeric(df, "B365H").values,
                 "b365_d": _to_numeric(df, "B365D").values,
                 "b365_a": _to_numeric(df, "B365A").values,
-                # Closing odds: Pinnacle Closing (PSCH/PSCD/PSCA) & Market Avg Closing
-                "psch": _coalesce_numeric(df, ["PSCH", "AvgCH", "B365CH"]).values,
-                "pscd": _coalesce_numeric(df, ["PSCD", "AvgCD", "B365CD"]).values,
-                "psca": _coalesce_numeric(df, ["PSCA", "AvgCA", "B365CA"]).values,
+                # Best market line across tracked bookmakers (historical line shopping)
+                "max_h": _coalesce_numeric(df, ["MaxH", "B365H", "AvgH"]).values,
+                "max_d": _coalesce_numeric(df, ["MaxD", "B365D", "AvgD"]).values,
+                "max_a": _coalesce_numeric(df, ["MaxA", "B365A", "AvgA"]).values,
+                # Sharp closing odds: Pinnacle Closing -> Betfair Exchange Closing -> Avg Closing
+                "psch": _coalesce_numeric(df, ["PSCH", "BFECH", "AvgCH", "B365CH"]).values,
+                "pscd": _coalesce_numeric(df, ["PSCD", "BFECD", "AvgCD", "B365CD"]).values,
+                "psca": _coalesce_numeric(df, ["PSCA", "BFECA", "AvgCA", "B365CA"]).values,
+                "max_ch": _coalesce_numeric(df, ["MaxCH", "B365CH", "AvgCH"]).values,
+                "max_cd": _coalesce_numeric(df, ["MaxCD", "B365CD", "AvgCD"]).values,
+                "max_ca": _coalesce_numeric(df, ["MaxCA", "B365CA", "AvgCA"]).values,
                 "avg_ch": _to_numeric(df, "AvgCH").values,
                 "avg_cd": _to_numeric(df, "AvgCD").values,
                 "avg_ca": _to_numeric(df, "AvgCA").values,
+                # Over / Under 2.5 odds
+                "b365_over_25": _to_numeric(df, "B365>2.5").values,
+                "b365_under_25": _to_numeric(df, "B365<2.5").values,
+                "max_over_25": _coalesce_numeric(df, ["Max>2.5", "B365>2.5"]).values,
+                "max_under_25": _coalesce_numeric(df, ["Max<2.5", "B365<2.5"]).values,
                 "source_file": csv_path.name,
                 "ingested_at": datetime.now(UTC).isoformat(timespec="seconds"),
             }
         )
 
-        # Deduplicate defensively on match_id keeping last record
         silver = silver.drop_duplicates(subset=["match_id"], keep="last").reset_index(drop=True)
-        logger.info("Parsed %d valid matches from %s", len(silver), csv_path.name)
+        n_real_xg = int(has_real_xg.sum())
+        logger.info(
+            "Parsed %d valid matches from %s (real_xG=%d, proxy_xG=%d)",
+            len(silver),
+            csv_path.name,
+            n_real_xg,
+            len(silver) - n_real_xg,
+        )
         return silver
 
     def load_all_normalized(self, force_download: bool = False) -> pd.DataFrame:

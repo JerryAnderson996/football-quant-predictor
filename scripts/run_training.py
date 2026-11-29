@@ -74,17 +74,24 @@ def run_training(
     ratings_path = artifacts_dir / "team_ratings.parquet"
     ratings_df.to_parquet(ratings_path, index=False)
 
+    fi_df = ensemble.gbm_model.feature_importances()
+    if not fi_df.empty:
+        fi_df.to_parquet(artifacts_dir / "feature_importances.parquet", index=False)
+
     summary: dict[str, object] = {
         "n_matches": len(gold_df),
         "n_teams": len(ensemble.dc_model.idx_to_team),
+        "n_features": len(feat_cols),
         "weight_dc": round(ensemble.weight_dc_, 4),
         "weight_gbm": round(1.0 - ensemble.weight_dc_, 4),
+        "market_shrinkage_w": round(ensemble.market_shrinkage_w_, 4),
         "dc_home_advantage": round(ensemble.dc_model.home_adv_, 4),
         "dc_rho": round(ensemble.dc_model.rho_, 4),
         "dc_converged": ensemble.dc_model.converged_,
         "val_log_loss_dc": round(ensemble.val_log_loss_dc_, 5),
         "val_log_loss_gbm": round(ensemble.val_log_loss_gbm_, 5),
         "val_log_loss_ensemble": round(ensemble.val_log_loss_ens_, 5),
+        "val_log_loss_anchored": round(ensemble.val_log_loss_anchored_, 5),
         "bundle_path": str(bundle_path),
     }
 

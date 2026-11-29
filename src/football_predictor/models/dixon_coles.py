@@ -282,8 +282,21 @@ class DixonColesModel(BaseMatchModel):
             )
         return self
 
-    def expected_goals(self, home_team_id: str, away_team_id: str) -> tuple[float, float]:
-        """Return expected Poisson intensities (lambda_home, mu_away) for a matchup."""
+    def expected_goals(
+        self,
+        home_team_id: str,
+        away_team_id: str,
+        home_att_penalty: float = 0.0,
+        home_def_penalty: float = 0.0,
+        away_att_penalty: float = 0.0,
+        away_def_penalty: float = 0.0,
+    ) -> tuple[float, float]:
+        """Return expected Poisson intensities (lambda_home, mu_away) for a matchup.
+
+        Optional non-negative log-space squad availability penalties adjust intensities:
+        - `att_penalty` reduces a team's expected goals scored.
+        - `def_penalty` increases the opponent's expected goals scored.
+        """
         if not self.idx_to_team:
             raise RuntimeError("DixonColesModel must be fitted before calling expected_goals.")
 
@@ -309,8 +322,10 @@ class DixonColesModel(BaseMatchModel):
             else mean_b
         )
 
-        lam = float(np.exp(np.clip(a_h + b_a + self.home_adv_, -4.0, 2.5)))
-        mu = float(np.exp(np.clip(a_a + b_h, -4.0, 2.5)))
+        eta_h = a_h + b_a + self.home_adv_ - home_att_penalty + away_def_penalty
+        eta_a = a_a + b_h - away_att_penalty + home_def_penalty
+        lam = float(np.exp(np.clip(eta_h, -4.0, 2.5)))
+        mu = float(np.exp(np.clip(eta_a, -4.0, 2.5)))
         return lam, mu
 
     def predict_score_matrix(
@@ -318,10 +333,21 @@ class DixonColesModel(BaseMatchModel):
         home_team_id: str,
         away_team_id: str,
         max_goals: int | None = None,
+        home_att_penalty: float = 0.0,
+        home_def_penalty: float = 0.0,
+        away_att_penalty: float = 0.0,
+        away_def_penalty: float = 0.0,
     ) -> np.ndarray:
         """Compute normalized (max_goals+1, max_goals+1) scoreline probability matrix."""
         k = self.config.max_goals if max_goals is None else max_goals
-        lam, mu = self.expected_goals(home_team_id, away_team_id)
+        lam, mu = self.expected_goals(
+            home_team_id,
+            away_team_id,
+            home_att_penalty=home_att_penalty,
+            home_def_penalty=home_def_penalty,
+            away_att_penalty=away_att_penalty,
+            away_def_penalty=away_def_penalty,
+        )
 
         goals = np.arange(0, k + 1, dtype=np.int64)
         p_home_goals = poisson.pmf(goals, lam)
@@ -346,10 +372,29 @@ class DixonColesModel(BaseMatchModel):
         away_team_id: str,
         max_goals: int | None = None,
         top_n: int = 5,
+        home_att_penalty: float = 0.0,
+        home_def_penalty: float = 0.0,
+        away_att_penalty: float = 0.0,
+        away_def_penalty: float = 0.0,
     ) -> tuple[MarketProbabilities, np.ndarray]:
         """Derive 1X2, Over/Under 2.5, BTTS, and Top-N exact scorelines from the score matrix."""
-        lam, mu = self.expected_goals(home_team_id, away_team_id)
-        mat = self.predict_score_matrix(home_team_id, away_team_id, max_goals=max_goals)
+        lam, mu = self.expected_goals(
+            home_team_id,
+            away_team_id,
+            home_att_penalty=home_att_penalty,
+            home_def_penalty=home_def_penalty,
+            away_att_penalty=away_att_penalty,
+            away_def_penalty=away_def_penalty,
+        )
+        mat = self.predict_score_matrix(
+            home_team_id,
+            away_team_id,
+            max_goals=max_goals,
+            home_att_penalty=home_att_penalty,
+            home_def_penalty=home_def_penalty,
+            away_att_penalty=away_att_penalty,
+            away_def_penalty=away_def_penalty,
+        )
         n = mat.shape[0]
         i_idx, j_idx = np.indices((n, n))
 

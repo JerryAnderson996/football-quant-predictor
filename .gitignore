@@ -15,6 +15,9 @@ htmlcov/
 # Data & generated artifacts
 data/bronze/*.csv
 data/bronze/club_elo_cache/
+data/bronze/cups_cache/
+data/bronze/availability_cache/
+data/bronze/odds_cache/
 data/silver/*.duckdb*
 data/silver/*.parquet
 data/gold/*.parquet

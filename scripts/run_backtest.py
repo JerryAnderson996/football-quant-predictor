@@ -40,7 +40,14 @@ def run_backtest(config_path: str | None = None) -> dict[str, object]:
 
     logger.info("=== WALK-FORWARD BACKTEST SUMMARY (Seasons: %s) ===", report["test_seasons"])
     logger.info("Calibration metrics:\n%s", json.dumps(report["calibration_metrics"], indent=2))
-    logger.info("Betting metrics:\n%s", json.dumps(report["betting_metrics"], indent=2))
+    logger.info(
+        "Pure Ensemble vs Pinnacle Open:\n%s",
+        json.dumps(report["betting_metrics"], indent=2),
+    )
+    logger.info(
+        "Market-Anchored Bayesian Ensemble vs Best Line (MaxH/D/A):\n%s",
+        json.dumps(report["line_shopping_metrics"], indent=2),
+    )
     logger.info("Per-season breakdown:\n%s", json.dumps(report["per_season"], indent=2))
     return report
 

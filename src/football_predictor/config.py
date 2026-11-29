@@ -63,16 +63,57 @@ class ClubEloConfig(BaseModel):
     timeout_seconds: float = 8.0
 
 
+class EuropeanScheduleConfig(BaseModel):
+    """Configuration for multi-competition European/Coppa schedule ingestion."""
+
+    enabled: bool = True
+    base_url: str = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+    cache_dir: Path = Path("data/bronze/cups_cache")
+    seasons: list[int] = Field(
+        default_factory=lambda: [2020, 2021, 2022, 2023, 2024, 2025, 2026]
+    )
+    timeout_seconds: float = 12.0
+
+
+class AvailabilityConfig(BaseModel):
+    """Configuration for live injuries, suspensions, and official lineups."""
+
+    api_football_base_url: str = "https://v3.football.api-sports.io"
+    api_football_league_id: int = 135
+    api_football_key: str | None = None
+    cache_dir: Path = Path("data/bronze/availability_cache")
+    cache_ttl_minutes: int = 30
+    timeout_seconds: float = 12.0
+
+
+class OddsAPIConfig(BaseModel):
+    """Configuration for multi-bookmaker live odds (The Odds API v4)."""
+
+    base_url: str = "https://api.the-odds-api.com/v4"
+    sport_key: str = "soccer_italy_serie_a"
+    cl_sport_key: str = "soccer_uefa_champs_league"
+    regions: str = "eu,uk"
+    markets: str = "h2h,totals"
+    sharp_bookmaker: str = "pinnacle"
+    api_key: str | None = None
+    cache_dir: Path = Path("data/bronze/odds_cache")
+    cache_ttl_minutes: int = 15
+    timeout_seconds: float = 12.0
+
+
 class IngestionConfig(BaseModel):
     """Data ingestion configuration."""
 
     football_data_base_url: str = "https://www.football-data.co.uk/mmz4281"
     league_code: str = "I1"
     seasons: list[str] = Field(
-        default_factory=lambda: ["2021", "2122", "2223", "2324", "2425", "2526"]
+        default_factory=lambda: ["2021", "2122", "2223", "2324", "2425", "2526", "2627"]
     )
     request_timeout_seconds: float = 20.0
     club_elo: ClubEloConfig = Field(default_factory=ClubEloConfig)
+    european_schedule: EuropeanScheduleConfig = Field(default_factory=EuropeanScheduleConfig)
+    availability: AvailabilityConfig = Field(default_factory=AvailabilityConfig)
+    odds_api: OddsAPIConfig = Field(default_factory=OddsAPIConfig)
 
 
 class FeaturesConfig(BaseModel):
@@ -127,10 +168,12 @@ class ModelsConfig(BaseModel):
 
 
 class BettingConfig(BaseModel):
-    """Devigging, EV filtering, and Fractional Kelly parameters."""
+    """Devigging, EV filtering, Bayesian shrinkage, and Fractional Kelly parameters."""
 
     devig_method: Literal["multiplicative", "power"] = "power"
     min_ev_threshold: float = 0.03
+    line_shopping_min_ev: float = 0.02
+    market_shrinkage_model_weight: float = 0.20
     kelly_fraction: float = 0.25
     max_stake_fraction: float = 0.03
     initial_bankroll: float = 1000.0
@@ -141,7 +184,7 @@ class BettingConfig(BaseModel):
 class BacktestConfig(BaseModel):
     """Walk-forward backtesting configuration."""
 
-    n_test_seasons: int = 2
+    n_test_seasons: int = 3
     retrain_interval_days: int = 28
     min_train_matches: int = 600
     odds_source: Literal["pinnacle_open", "market_avg_open"] = "pinnacle_open"
@@ -162,6 +205,9 @@ class EnvOverrides(BaseSettings):
     data_dir: Path | None = None
     artifacts_dir: Path | None = None
     club_elo_enabled: bool | None = None
+    european_schedule_enabled: bool | None = None
+    api_football_key: str | None = None
+    odds_api_key: str | None = None
     api_host: str = "127.0.0.1"
     api_port: int = 8000
 
@@ -180,6 +226,10 @@ class AppSettings(BaseModel):
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     betting: BettingConfig = Field(default_factory=BettingConfig)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
+
+
+def _resolve_path(path: Path, root: Path) -> Path:
+    return path if path.is_absolute() else (root / path).resolve()
 
 
 def load_settings(config_path: Path | str | None = None) -> AppSettings:
@@ -208,10 +258,9 @@ def load_settings(config_path: Path | str | None = None) -> AppSettings:
         **raw,
     )
 
-    # Resolve paths relative to root and apply optional env overrides
     paths = settings.paths.resolve_all(root)
     if env.data_dir is not None:
-        base_data = env.data_dir if env.data_dir.is_absolute() else (root / env.data_dir).resolve()
+        base_data = _resolve_path(env.data_dir, root)
         paths = PathsConfig(
             data_dir=base_data,
             bronze_dir=base_data / "bronze",
@@ -222,27 +271,54 @@ def load_settings(config_path: Path | str | None = None) -> AppSettings:
             team_mapping_path=paths.team_mapping_path,
         )
     if env.artifacts_dir is not None:
-        art = (
-            env.artifacts_dir
-            if env.artifacts_dir.is_absolute()
-            else (root / env.artifacts_dir).resolve()
-        )
-        paths = paths.model_copy(update={"artifacts_dir": art})
+        paths = paths.model_copy(update={"artifacts_dir": _resolve_path(env.artifacts_dir, root)})
 
-    club_elo_cache = settings.ingestion.club_elo.cache_dir
-    if not club_elo_cache.is_absolute():
-        club_elo_cache = (root / club_elo_cache).resolve()
-
-    club_elo_enabled = (
-        env.club_elo_enabled
-        if env.club_elo_enabled is not None
-        else settings.ingestion.club_elo.enabled
+    club_elo = settings.ingestion.club_elo.model_copy(
+        update={
+            "cache_dir": _resolve_path(settings.ingestion.club_elo.cache_dir, root),
+            "enabled": (
+                env.club_elo_enabled
+                if env.club_elo_enabled is not None
+                else settings.ingestion.club_elo.enabled
+            ),
+        }
     )
-    updated_club_elo = settings.ingestion.club_elo.model_copy(
-        update={"cache_dir": club_elo_cache, "enabled": club_elo_enabled}
+    euro_cfg = settings.ingestion.european_schedule.model_copy(
+        update={
+            "cache_dir": _resolve_path(settings.ingestion.european_schedule.cache_dir, root),
+            "enabled": (
+                env.european_schedule_enabled
+                if env.european_schedule_enabled is not None
+                else settings.ingestion.european_schedule.enabled
+            ),
+        }
     )
-    updated_ingestion = settings.ingestion.model_copy(update={"club_elo": updated_club_elo})
+    avail_key = env.api_football_key or settings.ingestion.availability.api_football_key
+    cleaned_avail_key = (
+        avail_key.strip() if isinstance(avail_key, str) and avail_key.strip() else None
+    )
+    avail_cfg = settings.ingestion.availability.model_copy(
+        update={
+            "cache_dir": _resolve_path(settings.ingestion.availability.cache_dir, root),
+            "api_football_key": cleaned_avail_key,
+        }
+    )
+    odds_key = env.odds_api_key or settings.ingestion.odds_api.api_key
+    odds_cfg = settings.ingestion.odds_api.model_copy(
+        update={
+            "cache_dir": _resolve_path(settings.ingestion.odds_api.cache_dir, root),
+            "api_key": odds_key.strip() if isinstance(odds_key, str) and odds_key.strip() else None,
+        }
+    )
 
+    updated_ingestion = settings.ingestion.model_copy(
+        update={
+            "club_elo": club_elo,
+            "european_schedule": euro_cfg,
+            "availability": avail_cfg,
+            "odds_api": odds_cfg,
+        }
+    )
     return settings.model_copy(update={"paths": paths, "ingestion": updated_ingestion})
 
 
