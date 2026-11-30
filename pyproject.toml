@@ -50,3 +50,7 @@ src = ["src", "scripts", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["B008"]
+
+
+[tool.ruff.lint.per-file-ignores]
+"src/football_predictor/dashboard/i18n.py" = ["E501"]
