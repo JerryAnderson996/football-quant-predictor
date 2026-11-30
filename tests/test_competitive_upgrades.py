@@ -247,3 +247,13 @@ def test_bayesian_market_shrinkage_and_line_shopping() -> None:
     pm = np.full((60, 3), 1 / 3)
     w, _ = optimize_shrinkage_weight(y, pm, ps)
     assert 0.0 <= w <= 1.0
+
+
+def test_dashboard_i18n_it_en_key_parity() -> None:
+    from football_predictor.dashboard.i18n import TRANSLATIONS, t
+
+    it_keys = set(TRANSLATIONS["it"].keys())
+    en_keys = set(TRANSLATIONS["en"].keys())
+    assert it_keys == en_keys, f"Mismatched i18n keys: {it_keys ^ en_keys}"
+    assert "Serie A" in t("it", "app_title")
+    assert "Serie A" in t("en", "app_title")

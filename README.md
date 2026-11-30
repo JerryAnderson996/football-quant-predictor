@@ -1,5 +1,7 @@
 # Football Quant Predictor
 
+> 🌐 Language / Lingua: **English** | [Italiano](README.it.md)
+
 Production-grade quantitative football match modeling, probability calibration, and Value Betting engine focused on **Serie A** (`I1`) with an extensible multi-league architecture ready for **UEFA Champions League** (`CL`).
 
 > **Guiding Principle:** The objective is **not** to maximize classification accuracy (1X2 hit rate), but to **minimize multiclass Log-Loss and Brier Score** (probability calibration) so Expected Value ($EV$), Closing Line Value ($CLV$), and Fractional Kelly bankroll sizing are mathematically coherent.
